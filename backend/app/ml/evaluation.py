@@ -1,10 +1,11 @@
+import os
 import numpy as np
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score, f1_score,
     mean_absolute_error, mean_squared_error, r2_score,
     confusion_matrix
 )
-from sklearn.model_selection import cross_val_score, train_test_split
+from sklearn.model_selection import cross_val_score, train_test_split, KFold
 from typing import Dict, Any, Tuple, List, Optional
 import time
 
@@ -23,8 +24,14 @@ def get_cv_scorer(metric: str) -> str:
 
 def evaluate_model(model, X, y, metric: str, cv_folds: int = 5) -> float:
     scorer = get_cv_scorer(metric)
-    scores = cross_val_score(model, X, y, cv=cv_folds, scoring=scorer, n_jobs=-1)
-    score = float(np.mean(scores))
+    n_jobs = 1 if (os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME')) else -1
+    try:
+        scores = cross_val_score(model, X, y, cv=cv_folds, scoring=scorer, n_jobs=n_jobs)
+        score = float(np.mean(scores))
+    except Exception:
+        kf = KFold(n_splits=max(2, min(cv_folds, 3)), shuffle=True, random_state=42)
+        scores = cross_val_score(model, X, y, cv=kf, scoring=scorer, n_jobs=n_jobs)
+        score = float(np.mean(scores))
     if metric in ('mae', 'mse', 'rmse'):
         score = abs(score)
     return round(score, 6)

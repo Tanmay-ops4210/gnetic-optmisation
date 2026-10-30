@@ -1,6 +1,10 @@
+import os
 from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
 from typing import Dict, Any, List, Optional, Callable
 import numpy as np
+
+def _get_n_jobs():
+    return 1 if (os.environ.get('VERCEL') or os.environ.get('AWS_LAMBDA_FUNCTION_NAME')) else -1
 
 def run_grid_search(
     model,
@@ -12,7 +16,7 @@ def run_grid_search(
 ) -> Dict[str, Any]:
     gs = GridSearchCV(
         model, param_grid, cv=cv, scoring=scoring,
-        n_jobs=-1, refit=True, return_train_score=False
+        n_jobs=_get_n_jobs(), refit=True, return_train_score=False
     )
     gs.fit(X, y)
     return {
@@ -39,7 +43,7 @@ def run_random_search(
 ) -> Dict[str, Any]:
     rs = RandomizedSearchCV(
         model, param_distributions, n_iter=n_iter,
-        cv=cv, scoring=scoring, n_jobs=-1,
+        cv=cv, scoring=scoring, n_jobs=_get_n_jobs(),
         refit=True, random_state=42, return_train_score=False
     )
     rs.fit(X, y)

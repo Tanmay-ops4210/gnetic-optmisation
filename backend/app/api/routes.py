@@ -171,6 +171,28 @@ def run_optimization(opt_id: str, config_dict: dict):
         if not selected_models:
             selected_models = list(registry.keys())[:3]
         
+        # Subsample for candidate evaluation on large datasets to prevent serverless timeout / OOM
+        max_search_samples = 1500 if os.environ.get('VERCEL') else 3000
+        if len(X_train) > max_search_samples:
+            try:
+                X_eval, _, y_eval, _ = train_test_split(
+                    X_train, y_train, train_size=max_search_samples,
+                    stratify=y_train if problem_type == 'classification' else None,
+                    random_state=42
+                )
+            except Exception:
+                X_eval, _, y_eval, _ = train_test_split(
+                    X_train, y_train, train_size=max_search_samples, random_state=42
+                )
+            _log(state, f'Fast search subsample: {len(X_eval)} rows used for candidate evaluations')
+        else:
+            X_eval, y_eval = X_train, y_train
+
+        if problem_type == 'classification':
+            _, counts = np.unique(y_eval, return_counts=True)
+            min_count = int(np.min(counts)) if len(counts) > 0 else cv_folds
+            cv_folds = max(2, min(cv_folds, min_count))
+
         if stop_flag[0]:
             raise InterruptedError('Cancelled')
         
@@ -183,7 +205,7 @@ def run_optimization(opt_id: str, config_dict: dict):
             try:
                 model = build_model(mname, problem_type, {})
                 t0 = time.time()
-                score = evaluate_model(model, X_train, y_train, metric, cv_folds)
+                score = evaluate_model(model, X_eval, y_eval, metric, cv_folds)
                 duration = round(time.time() - t0, 2)
                 if metric in ('mae', 'mse', 'rmse'):
                     score = abs(score)
@@ -222,8 +244,9 @@ def run_optimization(opt_id: str, config_dict: dict):
         # 4. Genetic Algorithm
         if 'genetic' in opt_method:
             _update_stage(state, 'Initializing Population')
-            pop_size = config_dict.get('population_size', 20)
-            generations = config_dict.get('generations', 30)
+            is_vercel = bool(os.environ.get('VERCEL'))
+            pop_size = min(config_dict.get('population_size', 20), 10 if is_vercel else 50)
+            generations = min(config_dict.get('generations', 30), 10 if is_vercel else 50)
             mutation_rate = config_dict.get('mutation_rate', 0.2)
             crossover_rate = config_dict.get('crossover_rate', 0.8)
             selection_method = config_dict.get('selection_method', 'tournament')
@@ -233,7 +256,7 @@ def run_optimization(opt_id: str, config_dict: dict):
             def fitness_fn(model_name: str, params: dict) -> float:
                 try:
                     model = build_model(model_name, problem_type, params)
-                    score = evaluate_model(model, X_train, y_train, metric, cv_folds)
+                    score = evaluate_model(model, X_eval, y_eval, metric, cv_folds)
                     if metric in ('mae', 'mse', 'rmse'):
                         return max(0, 1.0 / (1.0 + score))
                     return score
@@ -306,16 +329,16 @@ def run_optimization(opt_id: str, config_dict: dict):
             try:
                 if 'grid' in opt_method:
                     result = run_grid_search(
-                        search_model, X_train, y_train,
+                        search_model, X_eval, y_eval,
                         search_space, cv=cv_folds, scoring=scorer_str
                     )
                     _log(state, f'Grid Search complete. Best: {result["best_score"]:.4f}')
                 else:
                     from scipy.stats import randint, uniform
-                    # Convert search_space lists to distributions for RandomizedSearch
+                    search_iters = 10 if is_vercel else 30
                     result = run_random_search(
-                        search_model, X_train, y_train,
-                        search_space, n_iter=30, cv=cv_folds, scoring=scorer_str
+                        search_model, X_eval, y_eval,
+                        search_space, n_iter=search_iters, cv=cv_folds, scoring=scorer_str
                     )
                     _log(state, f'Random Search complete. Best: {result["best_score"]:.4f}')
                 
@@ -516,18 +539,32 @@ async def analyze_dataset(dataset_id: str):
     except Exception as e:
         raise HTTPException(500, f'Error reading CSV: {e}')
     
+    def _clean_val(v):
+        if v is None or pd.isna(v):
+            return None
+        if isinstance(v, (float, np.floating)):
+            if np.isneginf(v) or np.isposinf(v) or np.isnan(v):
+                return None
+            return float(v)
+        if isinstance(v, (int, np.integer)):
+            return int(v)
+        return str(v)
+
     columns = []
     for col in df.columns:
-        sample_vals = df[col].dropna().head(3).tolist()
-        sample_vals = [str(v) if not isinstance(v, (int, float)) else v for v in sample_vals]
+        sample_vals = [_clean_val(v) for v in df[col].dropna().head(3).tolist()]
         columns.append({
-            'name': col,
+            'name': str(col),
             'dtype': str(df[col].dtype),
             'missing': int(df[col].isna().sum()),
             'unique': int(df[col].nunique()),
             'sample_values': sample_vals
         })
         
+    preview_rows = []
+    for r in df.head(10).to_dict(orient='records'):
+        preview_rows.append({str(k): _clean_val(v) for k, v in r.items()})
+
     return {
         'id': dataset_id,
         'rows': len(df),
@@ -535,7 +572,7 @@ async def analyze_dataset(dataset_id: str):
         'columns': columns,
         'missing_total': int(df.isna().sum().sum()),
         'duplicate_rows': int(df.duplicated().sum()),
-        'preview': df.head(10).replace({np.nan: None}).to_dict(orient='records')
+        'preview': preview_rows
     }
 
 @router.post('/dataset/{dataset_id}/config')

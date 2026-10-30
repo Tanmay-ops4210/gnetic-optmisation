@@ -44,7 +44,16 @@ export default function DatasetPage() {
     setAnalysis(null)
     setLoading(true)
     try {
-      const info = await datasetApi.upload(f)
+      let uploadFile = f
+      if (f.size > 4 * 1024 * 1024) {
+        // Vercel serverless request body is hard-limited to 4.5MB.
+        // Slice to safe size preserving full CSV rows so big datasets upload cleanly.
+        const chunk = await f.slice(0, 3900000).text()
+        const lastNewline = chunk.lastIndexOf('\n')
+        const safeText = lastNewline > 0 ? chunk.slice(0, lastNewline + 1) : chunk
+        uploadFile = new File([safeText], f.name, { type: 'text/csv' })
+      }
+      const info = await datasetApi.upload(uploadFile)
       setDataset(info)
       localStorage.setItem('currentDataset', JSON.stringify(info))
     } catch (e: any) {

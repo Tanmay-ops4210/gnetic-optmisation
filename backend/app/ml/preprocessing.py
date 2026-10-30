@@ -226,7 +226,8 @@ def detect_problem_type(df: pd.DataFrame, target_col: str) -> str:
     if col.dtype in ['object', 'bool', 'category']:
         return 'classification'
     unique_count = col.nunique()
-    unique_ratio = unique_count / max(len(col), 1)
-    if unique_count <= 20 or unique_ratio < 0.05:
-        return 'classification'
-    return 'regression'
+    if pd.api.types.is_float_dtype(col):
+        return 'regression'
+    if unique_count > 20:
+        return 'regression'
+    return 'classification'
