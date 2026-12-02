@@ -1,7 +1,8 @@
+import math
 import random
 import numpy as np
 from typing import Dict, Any, List, Tuple, Callable, Optional
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import copy
 
 @dataclass
@@ -9,6 +10,7 @@ class Individual:
     params: Dict[str, Any]
     fitness: float = 0.0
     model_name: str = ''
+    valid: bool = True
 
 def _random_value(space_def: Tuple) -> Any:
     lo, hi, typ = space_def
@@ -46,15 +48,18 @@ def _mutate(individual: Dict, ga_space: Dict, rate: float) -> Dict:
 
 def _tournament_select(population: List[Individual], k: int = 3) -> Individual:
     candidates = random.sample(population, min(k, len(population)))
-    return max(candidates, key=lambda x: x.fitness)
+    return max(candidates, key=lambda x: (x.valid, x.fitness))
 
 def _roulette_select(population: List[Individual]) -> Individual:
-    total = sum(max(ind.fitness, 0) for ind in population)
+    total = sum(max(ind.fitness, 0) for ind in population if ind.valid)
     if total == 0:
-        return random.choice(population)
+        valid = [ind for ind in population if ind.valid]
+        return random.choice(valid if valid else population)
     r = random.uniform(0, total)
     cumulative = 0.0
     for ind in population:
+        if not ind.valid:
+            continue
         cumulative += max(ind.fitness, 0)
         if cumulative >= r:
             return ind
@@ -88,6 +93,7 @@ class GeneticAlgorithm:
         self.best_individual: Optional[Individual] = None
         self.fitness_history: List[Dict] = []
         self.all_evaluated: List[Dict] = []
+        self.failed_evaluations: int = 0
 
     def _init_population(self) -> List[Individual]:
         pop = []
@@ -98,12 +104,29 @@ class GeneticAlgorithm:
             pop.append(Individual(params=params, model_name=model_name))
         return pop
 
-    def _evaluate(self, individual: Individual) -> float:
+    def _evaluate(self, individual: Individual) -> Tuple[float, bool]:
         try:
             score = self.fitness_fn(individual.model_name, individual.params)
-            return max(0.0, score)
+            if score is None:
+                self.failed_evaluations += 1
+                return 0.0, False
+            score_f = float(score)
+            if math.isnan(score_f) or math.isinf(score_f):
+                self.failed_evaluations += 1
+                return 0.0, False
+            return max(0.0, score_f), True
         except Exception:
-            return 0.0
+            self.failed_evaluations += 1
+            return 0.0, False
+
+    def _record_eval(self, ind: Individual) -> None:
+        ind.fitness, ind.valid = self._evaluate(ind)
+        if ind.valid:
+            self.all_evaluated.append({
+                'model': ind.model_name,
+                'params': ind.params,
+                'score': ind.fitness,
+            })
 
     def _select(self, population: List[Individual]) -> Individual:
         if self.selection_method == 'roulette':
@@ -117,17 +140,14 @@ class GeneticAlgorithm:
         for ind in population:
             if self.stop_flag[0]:
                 break
-            ind.fitness = self._evaluate(ind)
-            self.all_evaluated.append({
-                'model': ind.model_name,
-                'params': ind.params,
-                'score': ind.fitness,
-            })
+            self._record_eval(ind)
         
         if not population:
-            return
+            return None
         
-        self.best_individual = max(population, key=lambda x: x.fitness)
+        valid_pop = [ind for ind in population if ind.valid]
+        if valid_pop:
+            self.best_individual = copy.deepcopy(max(valid_pop, key=lambda x: x.fitness))
         
         for gen in range(self.generations):
             if self.stop_flag[0]:
@@ -136,8 +156,8 @@ class GeneticAlgorithm:
             new_population = []
             
             # Elitism: keep best 2
-            sorted_pop = sorted(population, key=lambda x: x.fitness, reverse=True)
-            new_population.extend([copy.deepcopy(sorted_pop[0]), copy.deepcopy(sorted_pop[1])])
+            sorted_pop = sorted(population, key=lambda x: (x.valid, x.fitness), reverse=True)
+            new_population.extend([copy.deepcopy(ind) for ind in sorted_pop[:min(2, len(sorted_pop))]])
             
             while len(new_population) < self.pop_size:
                 if self.stop_flag[0]:
@@ -152,7 +172,6 @@ class GeneticAlgorithm:
                     c1_params, c2_params = _crossover(p1.params, p2.params, ga_space, 0.5)
                 else:
                     c1_params = copy.deepcopy(p1.params)
-                    c2_params = copy.deepcopy(p2.params)
                     # Possibly switch model
                     c2_model = random.choice(self.model_names)
                     ga_space2 = self.model_registry[c2_model]['ga_space']
@@ -162,26 +181,17 @@ class GeneticAlgorithm:
                         params=_mutate(c2_params, ga_space2, self.mutation_rate),
                         model_name=c2_model
                     )
-                    child2.fitness = self._evaluate(child2)
-                    self.all_evaluated.append({
-                        'model': child2.model_name,
-                        'params': child2.params,
-                        'score': child2.fitness,
-                    })
+                    self._record_eval(child2)
                     new_population.append(child2)
                     
-                    ga_space1 = self.model_registry[p1.model_name]['ga_space']
-                    child1 = Individual(
-                        params=_mutate(c1_params, ga_space1, self.mutation_rate),
-                        model_name=p1.model_name
-                    )
-                    child1.fitness = self._evaluate(child1)
-                    self.all_evaluated.append({
-                        'model': child1.model_name,
-                        'params': child1.params,
-                        'score': child1.fitness,
-                    })
-                    new_population.append(child1)
+                    if len(new_population) < self.pop_size:
+                        ga_space1 = self.model_registry[p1.model_name]['ga_space']
+                        child1 = Individual(
+                            params=_mutate(c1_params, ga_space1, self.mutation_rate),
+                            model_name=p1.model_name
+                        )
+                        self._record_eval(child1)
+                        new_population.append(child1)
                     continue
                 
                 ga_space1 = self.model_registry[p1.model_name]['ga_space']
@@ -189,12 +199,7 @@ class GeneticAlgorithm:
                     params=_mutate(c1_params, ga_space1, self.mutation_rate),
                     model_name=p1.model_name
                 )
-                child1.fitness = self._evaluate(child1)
-                self.all_evaluated.append({
-                    'model': child1.model_name,
-                    'params': child1.params,
-                    'score': child1.fitness,
-                })
+                self._record_eval(child1)
                 new_population.append(child1)
                 
                 if len(new_population) < self.pop_size:
@@ -203,28 +208,28 @@ class GeneticAlgorithm:
                         params=_mutate(c2_params, ga_space2, self.mutation_rate),
                         model_name=p2.model_name
                     )
-                    child2.fitness = self._evaluate(child2)
-                    self.all_evaluated.append({
-                        'model': child2.model_name,
-                        'params': child2.params,
-                        'score': child2.fitness,
-                    })
+                    self._record_eval(child2)
                     new_population.append(child2)
             
             population = new_population[:self.pop_size]
             
-            gen_best = max(population, key=lambda x: x.fitness)
-            if gen_best.fitness > self.best_individual.fitness:
-                self.best_individual = copy.deepcopy(gen_best)
-            
-            avg_fitness = float(np.mean([ind.fitness for ind in population]))
+            gen_valid = [ind for ind in population if ind.valid]
+            if gen_valid:
+                gen_best = max(gen_valid, key=lambda x: x.fitness)
+                if self.best_individual is None or gen_best.fitness > self.best_individual.fitness:
+                    self.best_individual = copy.deepcopy(gen_best)
+                avg_fitness = float(np.mean([ind.fitness for ind in gen_valid]))
+            else:
+                avg_fitness = 0.0
+
+            best_fit = self.best_individual.fitness if self.best_individual is not None else 0.0
             self.fitness_history.append({
                 'generation': gen + 1,
-                'best': round(self.best_individual.fitness, 6),
+                'best': round(best_fit, 6),
                 'avg': round(avg_fitness, 6),
             })
             
-            if self.callback:
+            if self.callback and self.best_individual is not None:
                 self.callback(gen + 1, self.best_individual, avg_fitness, population)
         
         return self.best_individual

@@ -66,7 +66,7 @@ export default function Results() {
           <div className="card">
             <h3 className="font-semibold text-white mb-2">Improvement</h3>
             <div className="flex items-end gap-2">
-              <span className="text-3xl font-bold text-emerald-400">+{result.improvement.toFixed(2)}%</span>
+              <span className="text-3xl font-bold text-emerald-400">{result.improvement >= 0 ? '+' : ''}{result.improvement.toFixed(2)}%</span>
             </div>
             <p className="text-sm text-slate-400 mt-1">over baseline ({formatScore(result.baseline_score, result.metric)})</p>
           </div>

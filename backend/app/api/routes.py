@@ -75,6 +75,35 @@ STAGES = [
     'Saving Results',
 ]
 
+VALID_METRICS = {
+    'classification': {'accuracy', 'f1', 'precision', 'recall'},
+    'regression': {'r2', 'mae', 'mse', 'rmse'},
+}
+ERROR_METRICS = {'mae', 'mse', 'rmse'}
+
+def normalize_and_validate_metric(metric: str, problem_type: str) -> str:
+    pt = (problem_type or '').strip().lower()
+    if pt not in VALID_METRICS:
+        raise ValueError(f"Unsupported problem_type: '{problem_type}'")
+    m = (metric or '').strip().lower()
+    if m not in VALID_METRICS[pt]:
+        raise ValueError(
+            f"Unsupported metric '{metric}' for {pt}. Allowed: {sorted(VALID_METRICS[pt])}"
+        )
+    return m
+
+def compute_improvement_pct(best_score: float, baseline_score: float, metric: str) -> float:
+    m = (metric or '').strip().lower()
+    if m in ERROR_METRICS:
+        if baseline_score > 0:
+            return round(((baseline_score - best_score) / baseline_score) * 100.0, 4)
+        return 0.0
+    if baseline_score > 0:
+        return round(((best_score - baseline_score) / baseline_score) * 100.0, 4)
+    if baseline_score == 0:
+        return round((best_score - baseline_score) * 100.0, 4)
+    return round(((best_score - baseline_score) / abs(baseline_score)) * 100.0, 4)
+
 def _default_state(opt_id: str, config: dict) -> dict:
     return {
         'id': opt_id,
@@ -93,6 +122,7 @@ def _default_state(opt_id: str, config: dict) -> dict:
         'fitness_history': [],
         'model_scores': [],
         'progress_pct': 0.0,
+        'metric': (config.get('metric') or 'accuracy').strip().lower(),
     }
 
 def _log(state: dict, msg: str):
@@ -112,6 +142,7 @@ def run_optimization(opt_id: str, config_dict: dict):
     db = get_db()
     
     try:
+        opt_start_time = time.perf_counter()
         state['status'] = 'running'
         db.execute(
             'UPDATE optimizations SET status=?, updated_at=? WHERE id=?',
@@ -137,8 +168,9 @@ def run_optimization(opt_id: str, config_dict: dict):
         _update_stage(state, 'Preprocessing')
         target_col = config_dict['target_column']
         features = config_dict['features']
-        problem_type = config_dict['problem_type']
-        metric = config_dict['metric']
+        problem_type = (config_dict['problem_type'] or '').strip().lower()
+        metric = normalize_and_validate_metric(config_dict['metric'], problem_type)
+        state['metric'] = metric
         
         if config_dict.get('remove_duplicates', True):
             before = len(df)
@@ -157,8 +189,14 @@ def run_optimization(opt_id: str, config_dict: dict):
         preprocessors[opt_id] = preprocessor
         
         test_size = config_dict.get('test_size', 0.2)
+        stratify_arg = None
+        if problem_type == 'classification':
+            _, y_counts = np.unique(y, return_counts=True)
+            n_test_samples = max(1, int(round(len(y) * test_size)))
+            if len(y_counts) >= 2 and int(np.min(y_counts)) >= 2 and n_test_samples >= len(y_counts):
+                stratify_arg = y
         X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=test_size, random_state=42
+            X, y, test_size=test_size, random_state=42, stratify=stratify_arg
         )
         _log(state, f'Train: {len(X_train)} | Test: {len(X_test)}')
         
@@ -235,6 +273,9 @@ def run_optimization(opt_id: str, config_dict: dict):
         best_params = {}
         best_score = baseline_best
         best_estimator = None
+        baseline_models_tested = state['models_tested']
+        is_vercel = bool(os.environ.get('VERCEL'))
+        pop_size = config_dict.get('population_size', 20)
         
         if stop_flag[0]:
             raise InterruptedError('Cancelled')
@@ -244,7 +285,6 @@ def run_optimization(opt_id: str, config_dict: dict):
         # 4. Genetic Algorithm
         if 'genetic' in opt_method:
             _update_stage(state, 'Initializing Population')
-            is_vercel = bool(os.environ.get('VERCEL'))
             pop_size = min(config_dict.get('population_size', 20), 10 if is_vercel else 50)
             generations = min(config_dict.get('generations', 30), 10 if is_vercel else 50)
             mutation_rate = config_dict.get('mutation_rate', 0.2)
@@ -254,29 +294,37 @@ def run_optimization(opt_id: str, config_dict: dict):
             state['total_generations'] = generations
             
             def fitness_fn(model_name: str, params: dict) -> float:
-                try:
-                    model = build_model(model_name, problem_type, params)
-                    score = evaluate_model(model, X_eval, y_eval, metric, cv_folds)
-                    if metric in ('mae', 'mse', 'rmse'):
-                        return max(0, 1.0 / (1.0 + score))
-                    return score
-                except Exception:
-                    return 0.0
+                model = build_model(model_name, problem_type, params)
+                score = evaluate_model(model, X_eval, y_eval, metric, cv_folds)
+                if metric in ERROR_METRICS:
+                    return 1.0 / (1.0 + score)
+                return score
+
+            def _to_metric_score(fitness_val: float) -> float:
+                if metric in ERROR_METRICS:
+                    return (1.0 / fitness_val - 1.0) if fitness_val > 0 else 0.0
+                return fitness_val
             
             def ga_callback(generation: int, best_ind, avg_fitness: float, population):
                 state['generation'] = generation
-                state['best_model'] = best_ind.model_name
-                actual_score = best_ind.fitness
-                if metric in ('mae', 'mse', 'rmse'):
-                    actual_score = best_ind.fitness  # inverted
-                state['best_score'] = round(actual_score, 4)
-                state['avg_score'] = round(avg_fitness, 4)
-                state['best_params'] = best_ind.params
-                state['models_tested'] = len(ga.all_evaluated)
+                actual_score = _to_metric_score(best_ind.fitness)
+                avg_actual = _to_metric_score(avg_fitness)
+                is_better = (
+                    (actual_score < best_score) if metric in ERROR_METRICS else (actual_score > best_score)
+                )
+                if is_better:
+                    state['best_model'] = best_ind.model_name
+                    state['best_score'] = round(actual_score, 4)
+                    state['best_params'] = best_ind.params
+                else:
+                    state['best_model'] = best_model_name
+                    state['best_score'] = round(best_score, 4)
+                state['avg_score'] = round(avg_actual, 4)
+                state['models_tested'] = baseline_models_tested + len(ga.all_evaluated)
                 state['fitness_history'].append({
                     'generation': generation,
-                    'best': round(best_ind.fitness, 6),
-                    'avg': round(avg_fitness, 6),
+                    'best': round(actual_score, 6),
+                    'avg': round(avg_actual, 6),
                 })
                 state['progress_pct'] = round(
                     (4 / len(STAGES) + (generation / generations) * (1 / len(STAGES))) * 100, 1
@@ -299,22 +347,30 @@ def run_optimization(opt_id: str, config_dict: dict):
             
             best_ind = ga.run()
             
-            if best_ind and best_ind.fitness > 0:
-                ga_score = best_ind.fitness
-                if metric not in ('mae', 'mse', 'rmse'):
+            state['fitness_history'] = [
+                {
+                    'generation': h['generation'],
+                    'best': round(_to_metric_score(h['best']), 6),
+                    'avg': round(_to_metric_score(h['avg']), 6),
+                }
+                for h in ga.fitness_history
+            ]
+            state['models_tested'] = baseline_models_tested + len(ga.all_evaluated)
+            if ga.failed_evaluations > 0:
+                _log(state, f'Skipped {ga.failed_evaluations} failed GA evaluations')
+
+            if best_ind and best_ind.valid:
+                ga_score = _to_metric_score(best_ind.fitness)
+                if metric not in ERROR_METRICS:
                     if ga_score > best_score:
                         best_score = ga_score
                         best_model_name = best_ind.model_name
                         best_params = best_ind.params
                 else:
-                    real_score = (1.0 / best_ind.fitness - 1.0) if best_ind.fitness > 0 else 999
-                    if real_score < best_score or best_score == baseline_best:
-                        best_score = real_score
+                    if ga_score < best_score:
+                        best_score = ga_score
                         best_model_name = best_ind.model_name
                         best_params = best_ind.params
-                
-                state['fitness_history'] = ga.fitness_history
-                state['models_tested'] = len(ga.all_evaluated)
                 _log(state, f'GA complete. Best: {best_model_name} {best_score:.4f}')
         
         if stop_flag[0]:
@@ -334,7 +390,6 @@ def run_optimization(opt_id: str, config_dict: dict):
                     )
                     _log(state, f'Grid Search complete. Best: {result["best_score"]:.4f}')
                 else:
-                    from scipy.stats import randint, uniform
                     search_iters = 10 if is_vercel else 30
                     result = run_random_search(
                         search_model, X_eval, y_eval,
@@ -342,17 +397,24 @@ def run_optimization(opt_id: str, config_dict: dict):
                     )
                     _log(state, f'Random Search complete. Best: {result["best_score"]:.4f}')
                 
-                search_score = abs(result['best_score'])
-                if metric in ('mae', 'mse', 'rmse'):
-                    if search_score < best_score:
-                        best_score = search_score
-                        best_params = result['best_params']
-                        best_estimator = result['best_estimator']
-                else:
-                    if search_score > best_score:
-                        best_score = search_score
-                        best_params = result['best_params']
-                        best_estimator = result['best_estimator']
+                search_valid = sum(
+                    1 for r in result.get('results', [])
+                    if r.get('mean_score') is not None and not np.isnan(r['mean_score']) and not np.isinf(r['mean_score'])
+                )
+                state['models_tested'] += search_valid
+
+                search_score = abs(result['best_score']) if metric in ERROR_METRICS else result['best_score']
+                if not np.isnan(search_score) and not np.isinf(search_score):
+                    if metric in ERROR_METRICS:
+                        if search_score < best_score:
+                            best_score = search_score
+                            best_params = result['best_params']
+                            best_estimator = result['best_estimator']
+                    else:
+                        if search_score > best_score:
+                            best_score = search_score
+                            best_params = result['best_params']
+                            best_estimator = result['best_estimator']
                 
                 state['best_score'] = round(best_score, 4)
                 state['best_params'] = best_params
@@ -374,16 +436,14 @@ def run_optimization(opt_id: str, config_dict: dict):
             final_model, X_train, X_test, y_train, y_test, metric, problem_type
         )
         
-        final_score = eval_result['primary_score']
+        test_score = eval_result['primary_score']
         feature_importance = get_feature_importance(final_model, preprocessor.feature_names)
         
-        # Build model comparison list
-        model_comparison = []
-        for ms in state['model_scores']:
-            model_comparison.append(ms)
+        # Build model comparison list (all on consistent CV scale)
+        model_comparison = list(state['model_scores'])
         model_comparison.append({
             'model': f'{best_model_name} (Optimized)',
-            'score': round(final_score, 4),
+            'score': round(best_score, 4),
             'time': 0,
             'type': 'optimized'
         })
@@ -394,23 +454,24 @@ def run_optimization(opt_id: str, config_dict: dict):
         joblib.dump({'model': final_model, 'preprocessor': preprocessor}, model_path)
         
         class_labels = preprocessor.get_class_labels()
-        
-        duration = sum(1 for _ in state['logs'])  # approximate
+        duration = round(time.perf_counter() - opt_start_time, 2)
+        improvement = compute_improvement_pct(best_score, baseline_best, metric)
         
         result_data = {
             'id': opt_id,
             'status': 'completed',
             'best_model': best_model_name,
             'best_params': best_params,
-            'best_score': round(final_score, 6),
+            'best_score': round(best_score, 6),
+            'test_score': round(test_score, 6),
             'baseline_score': round(baseline_best, 6),
-            'improvement': round(final_score - baseline_best, 6),
+            'improvement': improvement,
             'metric': metric,
             'problem_type': problem_type,
-            'total_generations': config_dict.get('generations', 30),
-            'population_size': config_dict.get('population_size', 20),
+            'total_generations': state['total_generations'],
+            'population_size': pop_size,
             'models_tested': state['models_tested'],
-            'duration': round(time.time() - time.mktime(datetime.utcnow().timetuple()), 2),
+            'duration': duration,
             'fitness_history': state['fitness_history'],
             'model_comparison': model_comparison,
             'confusion_matrix': eval_result.get('confusion_matrix'),
@@ -433,20 +494,20 @@ def run_optimization(opt_id: str, config_dict: dict):
                 row['original_name'],
                 best_model_name,
                 problem_type,
-                round(final_score, 6),
+                round(best_score, 6),
                 opt_method,
-                0.0,
+                duration,
                 datetime.utcnow().isoformat()
             )
         )
         db.commit()
         
         state['status'] = 'completed'
-        state['best_score'] = round(final_score, 4)
+        state['best_score'] = round(best_score, 4)
         state['best_model'] = best_model_name
         state['best_params'] = best_params
         state['progress_pct'] = 100.0
-        _log(state, f'Optimization complete! Best: {best_model_name} {final_score:.4f}')
+        _log(state, f'Optimization complete! Best: {best_model_name} {best_score:.4f} (test {test_score:.4f})')
         
     except InterruptedError:
         state['status'] = 'cancelled'
@@ -602,21 +663,28 @@ async def config_dataset(dataset_id: str, config: DatasetConfigUpdate):
 
 @router.post('/optimization/start')
 async def start_optimization(config: OptimizationConfig, background_tasks: BackgroundTasks):
+    try:
+        normalized_metric = normalize_and_validate_metric(config.metric, config.problem_type)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+    cfg_dict = config.model_dump() if hasattr(config, 'model_dump') else config.dict()
+    cfg_dict['metric'] = normalized_metric
     opt_id = str(uuid.uuid4())
     
     db = get_db()
     now = datetime.utcnow().isoformat()
     db.execute(
         'INSERT INTO optimizations (id, dataset_id, status, config, created_at, updated_at) VALUES (?,?,?,?,?,?)',
-        (opt_id, config.dataset_id, 'pending', config.model_dump_json(), now, now)
+        (opt_id, config.dataset_id, 'pending', json.dumps(cfg_dict), now, now)
     )
     db.commit()
     db.close()
     
-    optimization_states[opt_id] = _default_state(opt_id, config.model_dump())
+    optimization_states[opt_id] = _default_state(opt_id, cfg_dict)
     stop_flags[opt_id] = [False]
     
-    background_tasks.add_task(run_optimization, opt_id, config.model_dump())
+    background_tasks.add_task(run_optimization, opt_id, cfg_dict)
     
     return {'optimization_id': opt_id}
 
@@ -795,11 +863,15 @@ async def get_stats():
     try:
         db = get_db()
         datasets_count = db.execute('SELECT COUNT(*) FROM datasets').fetchone()[0]
-        opts_count = db.execute("SELECT COUNT(*) FROM optimizations WHERE status='completed'").fetchone()[0]
+        completed_rows = db.execute("SELECT result FROM optimizations WHERE status='completed'").fetchall()
+        opts_count = len(completed_rows)
         history = db.execute('SELECT score, optimization_method FROM history').fetchall()
         db.close()
         best_score = max([float(r['score']) for r in history]) if history else 0.0
-        models_tested = opts_count * 50
+        models_tested = sum(
+            int(json.loads(r['result']).get('models_tested', 0))
+            for r in completed_rows if r['result']
+        )
         return {
             'datasets_processed': datasets_count,
             'optimizations_completed': opts_count,

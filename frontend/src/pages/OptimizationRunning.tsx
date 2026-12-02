@@ -84,7 +84,7 @@ export default function OptimizationRunning() {
             <p className="text-xl font-bold text-slate-200">{status.models_tested}</p>
           </div>
           <div className="p-4 rounded-lg bg-slate-800/50">
-            <p className="text-xs text-slate-500 uppercase">Best Score</p>
+            <p className="text-xs text-slate-500 uppercase">Best Score{status.metric ? ` (${status.metric})` : ''}</p>
             <p className="text-xl font-bold text-emerald-400">{status.best_score.toFixed(4)}</p>
           </div>
           <div className="p-4 rounded-lg bg-slate-800/50">

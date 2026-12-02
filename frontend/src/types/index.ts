@@ -67,6 +67,7 @@ export interface OptimizationStatus {
   fitness_history: { generation: number; best: number; avg: number }[]
   model_scores: { model: string; score: number; time: number; type: string }[]
   progress_pct: number
+  metric?: string
 }
 
 export interface OptimizationResult {
@@ -75,6 +76,7 @@ export interface OptimizationResult {
   best_model: string
   best_params: Record<string, unknown>
   best_score: number
+  test_score?: number
   baseline_score: number
   improvement: number
   metric: string

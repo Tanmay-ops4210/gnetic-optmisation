@@ -69,6 +69,7 @@ class OptimizationStatus(BaseModel):
     fitness_history: List[Dict[str, float]]  # [{generation, best, avg}]
     model_scores: List[Dict[str, Any]]  # [{model, score, time}]
     progress_pct: float
+    metric: str = 'accuracy'
 
 class OptimizationResult(BaseModel):
     id: str
@@ -76,6 +77,7 @@ class OptimizationResult(BaseModel):
     best_model: str
     best_params: Dict[str, Any]
     best_score: float
+    test_score: Optional[float] = None
     baseline_score: float
     improvement: float
     metric: str

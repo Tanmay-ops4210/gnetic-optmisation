@@ -422,7 +422,7 @@ class PDFReportMaker(BaseReportMaker):
             ],
             [
                 Paragraph("<b>Relative Gain</b>", self.styles['TableTextBold']),
-                Paragraph(f"<font color='#059669'><b>+{improvement:.2f}%</b></font>", self.styles['TableTextBold']),
+                Paragraph(f"<font color='#059669'><b>{'+' if improvement >= 0 else ''}{improvement:.2f}%</b></font>", self.styles['TableTextBold']),
                 Paragraph("<b>Duration</b>", self.styles['TableTextBold']),
                 Paragraph(f"{duration:.1f}s", self.styles['TableText']),
             ],
